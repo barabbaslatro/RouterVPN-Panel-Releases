@@ -1,0 +1,508 @@
+--- a/etc/routervpn/panel-version
++++ b/etc/routervpn/panel-version
+@@ -1 +1 @@
+-3.31.0
++3.31.1
+--- a/usr/libexec/routervpn/routervpn.uc
++++ b/usr/libexec/routervpn/routervpn.uc
+@@ -4743,13 +4743,14 @@
+ 			'ok', 'code', 'pid', 'egressIp', 'configSha256', 'finishedAt'
+ 		]) || finished_at == null)
+ 			return { ok: false, code: 'invalid_operation_result', rolledBack: false, finishedAt: meta.createdAt };
+-		let valid_code = result?.code == 'connected' || result?.code == 'already_connected';
++		let selected = result.code === 'selected' && result.egressIp === null;
++		let valid_code = selected || result?.code == 'connected' || result?.code == 'already_connected';
+ 		let valid_pid = type(result?.pid) == 'int' && result.pid > 0 && result.pid <= 4194304;
+ 		let valid_ip = type(result?.egressIp) == 'string' &&
+ 			match(result.egressIp, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) != null;
+ 		let valid_hash = type(result?.configSha256) == 'string' &&
+ 			match(result.configSha256, /^[0-9a-f]{64}$/) != null;
+-		if (!valid_code || !valid_pid || !valid_ip || !valid_hash)
++		if (!valid_code || !valid_pid || (!selected && !valid_ip) || !valid_hash)
+ 			return { ok: false, code: 'invalid_operation_result', rolledBack: false, finishedAt: finished_at };
+ 		return {
+ 			ok: true, code: result.code, pid: result.pid,
+@@ -4976,14 +4977,14 @@
+ }
+ 
+ function launch_background_connect(candidate, new_health, old_health, active_candidate,
+-		sidecar_candidate, sidecar_slot, paths, launch_deadline) {
++		sidecar_candidate, sidecar_slot, paths, launch_deadline, manual) {
+ 	let helper = fs.lstat(CONNECT_HELPER);
+ 	if (helper?.type != 'file' || helper?.mode != 0755 || helper?.uid != 0 ||
+ 	    helper?.gid != 0 || helper?.nlink != 1 || helper?.perm?.user_exec !== true)
+ 		return 'failed';
+ 	let command = sprintf(
+-		'/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin %s launch %s %s %s %s %s %s %s %s %s %s %d 2>/dev/null',
+-		CONNECT_HELPER, candidate, new_health, old_health, active_candidate,
++		'/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ROUTERVPN_MANUAL_SELECTION=%d %s launch %s %s %s %s %s %s %s %s %s %s %d 2>/dev/null',
++		manual === true ? 1 : 0, CONNECT_HELPER, candidate, new_health, old_health, active_candidate,
+ 		sidecar_candidate, sidecar_slot,
+ 		paths.decision, paths.stage, paths.ready, paths.result, launch_deadline);
+ 	let process = fs.popen(command, 'r');
+@@ -5067,7 +5068,7 @@
+ }
+ 
+ function start_background_connect(profile, active, candidate, new_health, old_health, active_candidate,
+-		sidecar_candidate, sidecar_slot) {
++		sidecar_candidate, sidecar_slot, manual) {
+ 	reap_connect_claim(null);
+ 	let operation_id = 'connect-' + random_session_token();
+ 	let created_at = time();
+@@ -5078,7 +5079,7 @@
+ 		fail('503 Service Unavailable', 'Unable to create connect operation state');
+ 	}
+ 	let launch = launch_background_connect(candidate, new_health, old_health, active_candidate,
+-		sidecar_candidate, sidecar_slot, paths, created_at + 30);
++		sidecar_candidate, sidecar_slot, paths, created_at + 30, manual);
+ 	if (launch == 'busy') {
+ 		cleanup_connect_candidates(candidate, new_health, old_health, active_candidate, sidecar_candidate);
+ 		cleanup_connect_operation(operation_id);
+@@ -5258,12 +5259,12 @@
+ function auto_priority_pending(){
+  return auto_policy.manual_priority(auto_store.read(RUNTIME_DIR+'/manual-priority.json',1024),time());
+ }
+-function auto_manual_priority(seconds){
++function auto_manual_priority(seconds, wait_steps){
+  ensure_private_runtime_dir();
+  auto_store.write(RUNTIME_DIR+'/manual-priority.json',{until:time()+(seconds ?? 30)});
+  let path=RUNTIME_DIR+'/apply.lock',info=fs.lstat(path);
+  if(info!=null&&!private_operation_info(info,128))fail('503 Service Unavailable','Private operation lock is invalid');
+- for(let attempt=0;attempt<80;attempt++){
++ for(let attempt=0;attempt<(wait_steps??80);attempt++){
+   let h=fs.open(path,'ae',0600);if(!h)fail('503 Service Unavailable','Private operation lock is unavailable');
+   let locked=h.lock('xn')===true;h.close();
+   if(locked)return;
+@@ -5471,7 +5472,7 @@
+ 	response('202 Accepted', { ok: true, cancellationRequested: true });
+ }
+ 
+-function connect_selected_profile(profile, background, settings, precondition, policy_snapshot) {
++function connect_selected_profile(profile, background, settings, precondition, policy_snapshot, manual) {
+  let pinned_policy=policy_snapshot??policy_read();
+ 	let engine = resolved_profile_engine(profile);
+ 	if (engine == 'sing-box') {
+@@ -5537,7 +5538,7 @@
+ 	let active_candidate = runtime_candidate('active-candidate', active);
+ 	if (background)
+ 		start_background_connect(profile, active, candidate, new_health, old_health, active_candidate,
+-			sidecar_candidate, sidecar_slot);
++			sidecar_candidate, sidecar_slot, manual === true && precondition == null);
+ 	let result = run_connect_helper(candidate, new_health, old_health, active_candidate,
+ 		sidecar_candidate, sidecar_slot);
+ 	response('200 OK', {
+@@ -5554,14 +5555,21 @@
+ 	});
+ }
+ 
++function manual_profile_selection(request) {
++	// Give an in-flight automatic transaction time to yield before taking
++	// the active snapshot. Never steal the worker lock during a commit.
++	auto_manual_priority(30, 180);
++	let profile = selected_stored_profile(request.profileId);
++	connection.enable_session();
++	connect_selected_profile(profile, request.background,
++		read_tunnel_settings(), null, null, true);
++}
++
+ function connect_stored_profile() {
+ 	require_write_header();
+ 	require_owner();
+- auto_manual_priority(12);
+ 	let request = strict_connect_request(request_body());
+- connection.enable_session();
+-	connect_selected_profile(selected_stored_profile(request.profileId), request.background,
+-		read_tunnel_settings(), null);
++	manual_profile_selection(request);
+ }
+ 
+ function tunnel_base_outbound(profile, active) {
+@@ -7735,15 +7743,6 @@
+   age <= (status.phase == 'recovering' ? 100 : 15) ? status : null;
+ }
+ 
+-function auto_settings_get() {
+- require_owner();
+- let settings;
+- try { settings = read_failover_settings(); }
+- catch (e) { fail('503 Service Unavailable', 'Automatic failover settings are unavailable'); }
+- let status = read_failover_status();
+- response('200 OK', {ok: true, settings, available: status != null, status});
+-}
+-
+ function auto_settings_save() {
+  require_write_header();
+  require_owner();
+@@ -7791,6 +7790,20 @@
+      sprintf('%d:%d:%d:%d', config.inode, config.size, config.mtime, config.ctime) != guard.configStamp)
+   return null;
+  return signal;
++}
++
++function auto_settings_get() {
++ require_owner();
++ let settings;
++ try { settings = read_failover_settings(); }
++ catch (e) { fail('503 Service Unavailable', 'Automatic failover settings are unavailable'); }
++ let status = read_failover_status();
++ let id = failover_active_id(), now = route.mono();
++ let signal = id == null ? null : failover_signal(id, trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? ''), now);
++ let priority = auto_store.read(RUNTIME_DIR+'/manual-priority.json',1024);
++ let remaining = priority?.monitor === true && auto_policy.manual_priority(priority,time()) ? priority.until-time() : 0;
++ let selection = {id, healthy: signal?.ok ?? null, remaining};
++ response('200 OK', {ok: true, settings, available: status != null, status, selection});
+ }
+ 
+ function failover_latency(value) {
+--- a/usr/libexec/routervpn/routervpn-connect
++++ b/usr/libexec/routervpn/routervpn-connect
+@@ -63,6 +63,7 @@
+ sidecar_staged=0
+ previous_xray_enabled=disabled
+ previous_tproxy_enabled=disabled
++manual_selection=0
+ 
+ valid_operation_path() {
+     path="$1"
+@@ -163,6 +164,10 @@
+ }
+ 
+ cancel_requested() {
++    if [ -n "${failover_fingerprint:-}" ] && [ "$applied" = 0 ] && [ "$cancel_enabled" = 1 ] &&
++       [ "$RUNTIME_DIR/manual-priority.json" -nt "$active_candidate" ]; then
++        return 0
++    fi
+     [ "$operation_mode" -eq 1 ] && [ "$cancel_enabled" -eq 1 ] || return 1
+     decision="$(operation_decision 2>/dev/null || true)"
+     [ "$decision" = cancel ]
+@@ -206,11 +211,24 @@
+         return
+     fi
+     finished_at="$(date +%s)"
+-    payload="$(printf '{"ok":true,"code":"%s","pid":%s,"egressIp":"%s","configSha256":"%s","finishedAt":%s}' \
+-        "$code" "$pid" "$egress_ip" "$config_sha" "$finished_at")"
+-    write_operation_result "$payload" || return 1
+-    /usr/bin/ucode /usr/libexec/routervpn/route-watch.uc healthy >/dev/null 2>&1 || true
+-    cache_egress_success "$egress_ip" "$finished_at" || true
++    if [ "$manual_selection" = 1 ]; then
++        rm -f -- "$EGRESS_STATUS_FILE"
++        /usr/bin/ucode -S -e '
++            import * as store from "/usr/libexec/routervpn/auto-store.uc";
++            import * as connection from "/usr/libexec/routervpn/connection.uc";
++            store.write("/tmp/routervpn-runtime/manual-priority.json",{until:time()+30,monitor:true});
++            connection.finish_install();
++        ' >/dev/null 2>&1 || true
++        payload="$(printf '{"ok":true,"code":"selected","pid":%s,"egressIp":null,"configSha256":"%s","finishedAt":%s}' \
++            "$pid" "$config_sha" "$finished_at")"
++        write_operation_result "$payload" || return 1
++    else
++        payload="$(printf '{"ok":true,"code":"%s","pid":%s,"egressIp":"%s","configSha256":"%s","finishedAt":%s}' \
++            "$code" "$pid" "$egress_ip" "$config_sha" "$finished_at")"
++        write_operation_result "$payload" || return 1
++        /usr/bin/ucode /usr/libexec/routervpn/route-watch.uc healthy >/dev/null 2>&1 || true
++        cache_egress_success "$egress_ip" "$finished_at" || true
++    fi
+     operation_finished=1
+     terminal_result_persisted=1
+     set_stage complete || return 1
+@@ -1119,17 +1137,32 @@
+ fi
+ 
+ cancel_before_apply
+-set_stage preflight || true
+-preflight_proof_before=$(network_proof)
+-if ! health_check "$new_health" preflight; then
+-    emit_failure "$health_code" false
+-    exit 0
+-fi
+-selected_ip="$health_ip"
+-preflight_proof_sha=''
+-if [ "$preflight_proof_before" = "$(network_proof)" ]; then
+-    preflight_proof_sha="$preflight_proof_before"
+-    preflight_proof_at=$(awk '{print int($1)}' /proc/uptime)
++# Defer remote probes only for owner-selected profiles under strict routing.
++# Any unrecognized caller, incomplete protection or policy edit keeps the
++# normal preflight. A manual selection is never reported as a verified VPN.
++if [ "${ROUTERVPN_MANUAL_SELECTION:-0}" = 1 ] && [ "$operation_mode" = 1 ] &&
++   [ -z "$failover_fingerprint" ] && [ -z "$tunnel_guard" ] &&
++   /usr/bin/ucode -S -e '
++       import * as route from "/usr/libexec/routervpn/route.uc";
++       let actual=route.nft_status();
++       if(route.settings().mode!="strict" || !actual.present || actual.direct) exit(1);
++   ' >/dev/null 2>&1; then
++    manual_selection=1
++    selected_ip=""
++    health_ip=""
++else
++    set_stage preflight || true
++    preflight_proof_before=$(network_proof)
++    if ! health_check "$new_health" preflight; then
++        emit_failure "$health_code" false
++        exit 0
++    fi
++    selected_ip="$health_ip"
++    preflight_proof_sha=''
++    if [ "$preflight_proof_before" = "$(network_proof)" ]; then
++        preflight_proof_sha="$preflight_proof_before"
++        preflight_proof_at=$(awk '{print int($1)}' /proc/uptime)
++    fi
+ fi
+ candidate_sha="$(sha256sum "$candidate" | cut -d ' ' -f 1)"
+ active_candidate_sha="$(sha256sum "$active_candidate" | cut -d ' ' -f 1)"
+@@ -1138,7 +1171,7 @@
+ 
+ failover_admission measured || { emit_failure operation_conflict false; exit 0; }
+ 
+-if [ "$current_sha" = "$candidate_sha" ]; then
++if [ "$current_sha" = "$candidate_sha" ] && [ "$manual_selection" != 1 ]; then
+     cancel_before_apply
+     claim_status=0
+     claim_commit || claim_status="$?"
+@@ -1219,7 +1252,7 @@
+     rollback_and_emit config_checksum_mismatch
+ fi
+ set_stage verifying || true
+-if ! fresh_network_proof; then
++if [ "$manual_selection" != 1 ] && ! fresh_network_proof; then
+     # An automatic choice must still match its original fresh measurement.
+     # Roll back a stale or changed candidate, never accept an unmeasured one.
+     [ -z "$failover_fingerprint" ] || rollback_and_emit health_timeout
+--- a/usr/libexec/routervpn/production-health.uc
++++ b/usr/libexec/routervpn/production-health.uc
+@@ -16,7 +16,7 @@
+  try{return {value:json(raw),raw,stamp:stamp(b)};}catch(e){return null;}
+ }
+ function busy(){
+- let priority=store.read(DIR+'/manual-priority.json',1024);if((priority?.until??0)>time())return true;
++ let priority=store.read(DIR+'/manual-priority.json',1024);if(priority?.monitor!==true&&(priority?.until??0)>time())return true;
+  for(let path in [DIR+'/connect-operations/current','/etc/routervpn/connect-transaction','/etc/routervpn/connect-transaction.outcome','/etc/routervpn/connect-recovery-required','/etc/routervpn/singbox-reconcile-required','/etc/routervpn/singbox-reconcile.outcome'])if(fs.lstat(path)!=null)return true;
+  let path=DIR+'/apply.lock',s=fs.lstat(path);if(s!=null&&!private_file(s,128))return true;
+  let handle=fs.open(path,'ae',0600);if(!handle)return true;
+@@ -85,8 +85,13 @@
+ let path=DIR+'/production-health.lock',info=fs.lstat(path);if(info!=null&&!private_file(info,128))die('health_lock_private');
+ let lock=fs.open(path,'ae',0600);if(!lock||lock.lock('xn')!==true)exit(0);
+ while(true){
+- let started=now_ms(),result;
++ let started=now_ms(),result,old=fs.lstat(ACTIVE)?.inode;
+  try{result=sample();}catch(e){result={skipped:true,code:'health_monitor_unavailable'};}
+  if(ARGV[0]=='once'){printf('%.J\n',result);break;}
+- let remaining=10000-(now_ms()-started);if(remaining>0)sleep(int(remaining));
++ let delay=result?.skipped && result.code=='manual_or_paused' ? 1000 : 10000;
++ while(now_ms()-started<delay && old==fs.lstat(ACTIVE)?.inode){
++  let remaining=int(delay-(now_ms()-started));
++  if(remaining<=0)break;
++  sleep(min(1000,remaining));
++ }
+ }
+--- a/www-routervpn/routervpn/index.html
++++ b/www-routervpn/routervpn/index.html
+@@ -1208,7 +1208,7 @@
+         </div>
+ 
+         <div class="owner-settings" data-owner-only data-router-only hidden>
+-          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.31.0"
++          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.31.1"
+                    aria-labelledby="panelUpdateTitle">
+             <div class="panel-heading">
+               <div class="panel-heading__icon" aria-hidden="true">
+@@ -1335,6 +1335,7 @@
+             <div class="button-row"><button id="autoSave" class="button button--primary" type="submit" disabled>Сохранить</button></div>
+             <p id="autoSaveStatus" class="field__hint" role="status" hidden></p>
+           </form>
++          <p id="manualSelectionStatus" class="muted" role="status" hidden></p>
+           <p id="autoStatus" class="muted" role="status" aria-live="polite">Проверяем состояние автопереключения…</p>
+         </article>
+         <details id="proxyImportSection" class="panel proxy-section" data-proxy-section="import" >
+@@ -1423,10 +1424,10 @@
+ 
+   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+ 
+-  <script src="/routervpn/static/app.js?v=5cdae77d7336"></script>
++  <script src="/routervpn/static/app.js?v=201cce5298e3"></script>
+ <script src="/routervpn/static/route.js?v=3d3165649e7b"></script>
+ <script src="/routervpn/static/policy.js?v=c5d33efb66fe"></script>
+   <script src="/routervpn/static/update.js?v=98762d296151"></script>
+-  <script src="/routervpn/static/auto.js?v=3a00c7825c74"></script>
++  <script src="/routervpn/static/auto.js?v=c418122cd5a9"></script>
+ </body>
+ </html>
+--- a/www-routervpn/routervpn/static/app.js
++++ b/www-routervpn/routervpn/static/app.js
+@@ -29,6 +29,7 @@
+ let previewReady = false;
+ let selectedStoredProfileId = null;
+ let currentActiveProfileId = null;
++let manualSelection = null;
+ let profileConnectionBusy = false;
+ let profileConnectionOperation = null;
+ let profileConnectionGeneration = 0;
+@@ -373,6 +374,11 @@
+   clearSubscriptionEditSecrets();
+   clearOwnerSettingsSecrets();
+   profileConnectionTestResults.clear();
++  manualSelection = null;
++  if ($("manualSelectionStatus")) {
++    $("manualSelectionStatus").textContent = "";
++    $("manualSelectionStatus").hidden = true;
++  }
+   stopWifiSettingsMonitoring(true);
+   stopTrafficMonitoring(true);
+   stopProfileConnectionPolling();
+@@ -4330,12 +4336,36 @@
+     .filter((card) => card.dataset.profileId === profileId);
+ }
+ 
++function syncManualSelection(selection, automatic = false) {
++  if (!selection?.id || currentRole !== "owner") return;
++  const profile = storedProfileById(selection.id);
++  if (!profile) return;
++  const changed = selection.id !== currentActiveProfileId;
++  if (changed) renderActiveProfile({active: {...profile, profileId: selection.id}});
++  manualSelection = {id: selection.id, healthy: selection.healthy};
++  const name = profile.displayName || profile.name || "VPN";
++  const label = $("manualSelectionStatus");
++  if (label) {
++    const wait = automatic && selection.remaining > 0 ? " Автовыбор возобновится через " + selection.remaining + " с." : "";
++    const text = selection.healthy === true ? name + " · Связь подтверждена." :
++      name + (selection.healthy === false ? " · Нет связи. Можно повторить подключение." : " · Проверяем связь…") + wait;
++    if (label.textContent !== text) label.textContent = text;
++    label.hidden = false;
++  }
++  for (const card of findProfileConnectionCards(selection.id)) {
++    const button = card.querySelector(".profile-card__connect");
++    if (button) restoreProfileConnectButton(button, card);
++  }
++}
++
+ function restoreProfileConnectButton(button, card) {
+   const supported = button.dataset.supported === "true";
+   const active = card?.dataset.profileId === currentActiveProfileId;
++  const verified = active && manualSelection?.id === currentActiveProfileId ? manualSelection.healthy : null;
+   button.disabled = profileConnectionBusy || profileEditBusy || profileQuickTestBusy ||
+-    subscriptionBusy || !supported || active;
+-  button.textContent = active ? "Подключено" : !supported ? "Не поддерживается" : "Подключить";
++    subscriptionBusy || !supported || (active && verified !== false);
++  button.textContent = !supported ? "Не поддерживается" : !active ? "Подключить" :
++    verified === true ? "Подключено" : verified === false ? "Повторить" : "Выбран";
+   button.classList.toggle("is-current", active);
+ }
+ 
+@@ -4594,6 +4624,8 @@
+   if (expectedProfileId && result.profile.id !== expectedProfileId)
+     throw new Error("Роутер подтвердил другой активный профиль");
+   currentActiveProfileId = result.profile.id;
++  const pending = result.code === "selected";
++  manualSelection = {id: result.profile.id, healthy: pending ? null : !!result.egressIp};
+   profileStore.activeMatch = { status: "matched", matchedProfileId: currentActiveProfileId };
+   document.querySelectorAll(".profile-card").forEach((item) => {
+     const active = item.dataset.profileId === currentActiveProfileId;
+@@ -4604,6 +4636,15 @@
+   const displayName = String(result.profile.displayName || "VPN profile");
+   if ($("activeProfileNameValue")) $("activeProfileNameValue").textContent = displayName;
+   setOptionalDetail("activeProtocolValue", String(result.profile.protocol || "").toUpperCase());
++  if (pending) {
++    egressCheckGeneration += 1;
++    renderEgressStatus({available: false, ok: false});
++    if ($("externalIpValue")) $("externalIpValue").textContent = "Проверяем связь…";
++    syncManualSelection(manualSelection);
++    addEvent("Выбран сервер " + displayName + ". Проверяем связь.");
++    toast("Выбран сервер " + displayName + ". Проверяем связь.");
++    return;
++  }
+   renderEgressStatus({
+     available: true,
+     ok: Boolean(result.egressIp),
+@@ -4656,7 +4697,8 @@
+     return;
+   }
+   if (profileConnectionBusy || profileEditBusy || profileQuickTestBusy) return;
+-  if (profile.id === currentActiveProfileId) {
++  if (profile.id === currentActiveProfileId &&
++      !(manualSelection?.id === profile.id && manualSelection.healthy === false)) {
+     restoreProfileConnectButton(connectButton, card);
+     return;
+   }
+@@ -4691,7 +4733,7 @@
+     let result;
+     try {
+       result = await profileOperationApi("/api/profiles/connect",
+-        { profileId: profile.id, background: true }, 15000);
++        { profileId: profile.id, background: true }, 26000);
+     } catch (error) {
+       if (!profileConnectionStartMayHaveBeenAccepted(error)) throw error;
+       const recovery = await recoverAmbiguousProfileConnectionStart(profile.id, operation);
+--- a/www-routervpn/routervpn/static/auto.js
++++ b/www-routervpn/routervpn/static/auto.js
+@@ -73,6 +73,7 @@
+     if (!visible() || loading || saving) return;
+     const requestedGeneration = panelSessionGeneration;
+     const requestedRevision = revision;
++    const requestedOperation = profileConnectionGeneration;
+     if (generation !== requestedGeneration) {
+       generation = requestedGeneration;
+       settings = null;
+@@ -89,13 +90,12 @@
+       settings = value.settings;
+       available = value.available === true;
+       if (!keepChoice) toggle.checked = settings.enabled;
+-      const activeId = value.status?.activeId;
+-      if (available && settings.enabled && activeId && activeId !== currentActiveProfileId &&
+-          !profileConnectionBusy && !subscriptionBusy && !profileEditBusy && profileStoreProjectionLoaded) {
+-        const active = storedProfileById(activeId);
+-        if (active) renderActiveProfile({active: {...active, profileId: activeId}});
+-      }
+-      const text = describeStatus(value.status);
++      if (requestedOperation === profileConnectionGeneration && !profileConnectionBusy &&
++          !subscriptionBusy && !profileEditBusy && profileStoreProjectionLoaded)
++        syncManualSelection(value.selection, settings.enabled);
++      const text = settings.enabled && value.selection?.remaining > 0
++        ? "Приоритет ручного выбора. Проверка связи продолжается."
++        : describeStatus(value.status);
+       if (status.textContent !== text) status.textContent = text;
+       updateControls();
+     } catch {
+--- a/runtime-install.uc
++++ b/runtime-install.uc
+@@ -7,7 +7,7 @@
+ 
+ const catalog = __RUNTIME_CATALOG__;
+ const digests = __RUNTIME_SHA256__;
+-const journal = '/etc/routervpn/runtime-3.31.0-transaction';
++const journal = '/etc/routervpn/runtime-3.31.1-transaction';
+ const panel = '/usr/libexec/routervpn/routervpn.uc';
+ const monitor = '/etc/init.d/routervpn-production-health';
+ const autopilot = '/etc/init.d/routervpn-autopilot';
+@@ -61,8 +61,8 @@
+ let update_lock = lock('/tmp/routervpn-panel-update', 'lock');
+ let apply_lock = lock(runtime, 'apply.lock');
+ if (fs.lstat('/etc/routervpn/panel-update-transaction/pending.json') != null ||
+-    trim(fs.readfile('/etc/routervpn/panel-version') ?? '') != '3.31.0')
+-    die('Complete the signed 3.31.0 panel update first');
++    trim(fs.readfile('/etc/routervpn/panel-version') ?? '') != '3.31.1')
++    die('Complete the signed 3.31.1 panel update first');
+ check_digest(panel, '__PANEL_SHA256__');
+ let files = {};
+ for (let path in keys(catalog)) {
+@@ -74,7 +74,7 @@
+     files[path] = fs.readfile(path);
+ }
+ if (ARGV[0] == 'check') {
+-    print('Runtime 3.31.0 verified\n');
++    print('Runtime 3.31.1 verified\n');
+     exit(0);
+ }
+ let auto_lock, monitor_lock, failure;
+@@ -95,6 +95,7 @@
+ if (auto_lock) auto_lock.close();
+ apply_lock.close();
+ let startup_time = route.mono();
++if (ARGV[1]=='maintenance') store.write(runtime+'/manual-priority.json',{until:time()+15,monitor:true});
+ run([monitor, 'start']);
+ run([autopilot, 'start']);
+ if (failure != null) die('Runtime installation failed: ' + failure);
+@@ -109,4 +110,4 @@
+     sleep(500);
+ }
+ update_lock.close();
+-print('Runtime 3.31.0 installed\n');
++print('Runtime 3.31.1 installed\n');
