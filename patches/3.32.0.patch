@@ -1,0 +1,347 @@
+--- a/etc/routervpn/panel-version
++++ b/etc/routervpn/panel-version
+@@ -1 +1 @@
+-3.31.1
++3.32.0
+--- a/usr/libexec/routervpn/routervpn-connect
++++ b/usr/libexec/routervpn/routervpn-connect
+@@ -758,6 +758,18 @@
+         stop_health
+         return 1
+     fi
++    # Measure over the same isolated outbound before stopping it. A speed
++    # service failure is never a reason to interrupt the running tunnel.
++    health_speed_kbps=0
++    if [ "$suffix" = preflight ] && [ -n "$failover_fingerprint" ] && [ "$failover_reason" = slow ]; then
++        health_speed_kbps="$(/usr/bin/ucode /usr/libexec/routervpn/routervpn.uc --auto-speed-candidate 2>/dev/null || true)"
++        case "$health_speed_kbps" in ''|*[!0-9]*) health_speed_kbps=0 ;; esac
++        if cancel_requested; then
++            health_code=operation_cancelled
++            stop_health
++            return 1
++        fi
++    fi
+     stop_health
+     rm -f -- "$log" "$output" "$dns_output"
+     if [ "$suffix" = preflight ] && [ -n "$failover_fingerprint" ]; then
+@@ -1061,7 +1073,7 @@
+     esac
+     [ "$(/usr/bin/ucode /usr/libexec/routervpn/routervpn.uc --auto-failover-guard \
+         "$failover_active" "$failover_backup" "$failover_fingerprint" \
+-        "$failover_reason" "$failover_limit" "$failover_latency" 2>/dev/null)" = ready ]
++        "$failover_reason" "$failover_limit" "$failover_latency" "${health_speed_kbps:-0}" 2>/dev/null)" = ready ]
+ }
+ failover_admission initial || { emit_failure operation_conflict false; exit 0; }
+ case "$sidecar_slot:$sidecar_candidate" in
+--- a/usr/libexec/routervpn/routervpn.uc
++++ b/usr/libexec/routervpn/routervpn.uc
+@@ -7738,6 +7738,7 @@
+ 
+ function read_failover_status() {
+  let status = auto_store.read(FAILOVER_STATUS, 4096);
++ if (type(status) == 'object') delete status.speedProof;
+  let now = route.mono(), age = now - (status?.heartbeat ?? 0);
+  return status?.schemaVersion === 3 && type(status.heartbeat) == 'int' && age >= 0 &&
+   age <= (status.phase == 'recovering' ? 100 : 15) ? status : null;
+@@ -7806,6 +7807,94 @@
+  response('200 OK', {ok: true, settings, available: status != null, status, selection});
+ }
+ 
++// Measure only an already degraded path. Both probes use a fixed local proxy
++// with an empty no-proxy list, no redirects and no file containing the body.
++const SPEED_INTERVAL = 600;
++const SPEED_WINDOW = 75;
++const SPEED_MIN_KBPS = 3000;
++const SPEED_CANDIDATES = 3;
++
++function transfer_kbps(raw, rc) {
++ let m = match(trim(raw), /^200 ([0-9]+) ([0-9]+\.[0-9]+) ([0-9]+\.[0-9]+)$/);
++ if (!m) return null;
++ let bytes = int(m[1]), first = +m[2], total = +m[3];
++ // A slow line may hit the six second deadline mid-body. Never count an
++ // HTTP error page, an early disconnect or a failed TLS negotiation.
++ if (bytes < 65536 || bytes > 1048576 || first <= 0 || total <= first ||
++     (rc == 0 ? bytes != 1048576 : rc != 28 || total < 5.9)) return null;
++ let rate = int(bytes * 0.008 / (total - first));
++ return rate > 0 && rate <= 10000000 ? rate : null;
++}
++
++function measure_speed(candidate) {
++ let proxy = candidate ? '--proxy http://127.0.0.1:20881' : '--socks5-hostname 127.0.0.1:1081';
++ let p = fs.popen("exec /usr/bin/curl --disable --silent --fail --noproxy '' " + proxy +
++  " --proto '=https' --max-redirs 0 --connect-timeout 4 --max-time 6 --max-filesize 1048576" +
++  " --output /dev/null --write-out '%{http_code} %{size_download} %{time_starttransfer} %{time_total}'" +
++  " 'https://speed.cloudflare.com/__down?bytes=1048576' 2>/dev/null", 'r');
++ if (!p) return null;
++ let raw = p.read('all') ?? '', rc = p.close();
++ return transfer_kbps(raw, rc);
++}
++
++function speed_gain(current, other) {
++ return type(current) == 'int' && current > 0 && current < SPEED_MIN_KBPS &&
++  type(other) == 'int' && other >= current + 500 && other * 100 >= current * 135;
++}
++
++function speed_generation(guard) {
++ return join(':', [guard.pid, guard.start, guard.configStamp, guard.configSha256]);
++}
++
++// Sustained traffic on the protected bridge can show a drop even while a
++// tiny HTTPS health request is still fast. Ignore idle time and counter resets.
++function download_dropped(state, at, bytes) {
++ let delta = at - (state.rxAt ?? at), prior = state.rxBytes;
++ state.rxAt = at;
++ state.rxBytes = bytes;
++ if (delta < 5 || delta > 20 || prior == null || bytes == null || bytes < prior) return false;
++ let kbps = int((bytes - prior) * 0.008 / delta);
++ if (kbps >= SPEED_MIN_KBPS) {
++  state.recentFastAt = at;
++  state.recentRate = kbps;
++ }
++ return kbps >= 200 && kbps < SPEED_MIN_KBPS && state.recentFastAt != null &&
++  at - state.recentFastAt <= 120 && kbps * 2 < state.recentRate;
++}
++
++function speed_proof(active_id, signal, now) {
++ let proof = auto_store.read(FAILOVER_STATUS, 4096)?.speedProof;
++ if (signal?.ok !== true || proof?.id != active_id || proof?.boot != signal.bootId ||
++     proof.generation != speed_generation(signal.guard) || type(proof.at) != 'int' ||
++     proof.at > now || now - proof.at > SPEED_WINDOW ||
++     type(proof.kbps) != 'int' || proof.kbps <= 0 || proof.kbps >= SPEED_MIN_KBPS) return null;
++ return proof;
++}
++
++function speed_round(state, sample, now) {
++ if (state.roundAt != null && now - state.roundAt <= SPEED_WINDOW &&
++     length(state.attemptedIds) < SPEED_CANDIDATES) return true;
++ state.roundAt = null;
++ if (now < state.nextSpeedAt) return false;
++ state.nextSpeedAt = now + SPEED_INTERVAL;
++ failover_publish(state, 'measuring', now);
++ let rate = measure_speed(false);
++ now = route.mono();
++ let fresh = failover_signal(state.activeId, sample.bootId, now);
++ if (fresh?.ok !== true || speed_generation(fresh.guard) != state.generation ||
++     !read_failover_settings().enabled || failover_pause_reason() != null ||
++     failover_active_id() != state.activeId) return false;
++ state.speedAt = time();
++ state.speedKbps = rate;
++ if (rate == null || rate >= SPEED_MIN_KBPS) return false;
++ failover_reset_candidates(state);
++ state.speedProof = {id:state.activeId, boot:sample.bootId,
++  generation:state.generation, kbps:rate, at:now, dropped:state.dropped};
++ state.roundAt = now;
++ return true;
++}
++
++
+ function failover_latency(value) {
+  return (type(value) == 'int' || type(value) == 'double') && value >= 1 && value <= 6000 ?
+   int(value) : null;
+@@ -7821,13 +7910,14 @@
+  return limit;
+ }
+ 
+-function failover_signal_matches(signal, reason, limit, candidate_latency) {
++function failover_signal_matches(signal, reason, limit, candidate_latency, candidate_rate) {
+  if (reason == 'unreachable') return signal?.ok === false;
+  if (reason != 'slow' || signal?.ok !== true) return false;
+- let active_latency = failover_latency(signal.guard?.latencyMs);
+- if (active_latency == null || active_latency < limit) return false;
+- return candidate_latency == null ||
+-  (candidate_latency <= active_latency * 0.75 && active_latency - candidate_latency >= 150);
++ let proof = speed_proof(signal.profileId, signal, route.mono());
++ let latency = failover_latency(signal.guard?.latencyMs);
++ if (!proof || latency == null || (!proof.dropped && latency < limit)) return false;
++ if (candidate_latency == null) return true;
++ return candidate_latency <= latency + 300 && speed_gain(proof.kbps, candidate_rate);
+ }
+ 
+ function failover_eligible(profile) {
+@@ -7861,7 +7951,7 @@
+  return filter(state.candidateIds, id => id != active_id);
+ }
+ 
+-function failover_guard(active_id, candidate_id, reason, limit, candidate_latency, expected_fingerprint) {
++function failover_guard(active_id, candidate_id, reason, limit, candidate_latency, expected_fingerprint, candidate_rate) {
+  if (!valid_profile_id(active_id) || !valid_profile_id(candidate_id) || active_id == candidate_id ||
+      type(limit) != 'int' || limit < FAILOVER_SLOW_MIN_MS || limit > FAILOVER_SLOW_MAX_MS ||
+      (expected_fingerprint != null && match(expected_fingerprint, /^[0-9a-f]{64}$/) == null))
+@@ -7870,7 +7960,7 @@
+   return false;
+  let boot_id = trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? '');
+  let signal = failover_signal(active_id, boot_id, route.mono());
+- if (!failover_signal_matches(signal, reason, limit, candidate_latency)) return false;
++ if (!failover_signal_matches(signal, reason, limit, candidate_latency, candidate_rate)) return false;
+  if (expected_fingerprint == null) return true;
+  let candidate = stored_profile_by_id(candidate_id);
+  return failover_eligible(candidate) && private_sha256(sprintf('%.J', candidate)) == expected_fingerprint;
+@@ -7915,7 +8005,9 @@
+ function failover_publish(state, phase, now) {
+  let status = {schemaVersion: 3, phase, activeId: state.activeId, failures: state.failures,
+   degradedSamples: state.degradedSamples, latencyMs: state.latencyMs, reason: state.reason,
+-  lastSwitchAt: state.lastSwitchAt};
++  lastSwitchAt: state.lastSwitchAt, speedKbps: state.speedKbps, speedAt: state.speedAt};
++ if (phase == 'recovering' && state.reason == 'slow' && state.roundAt != null)
++  status.speedProof = state.speedProof;
+  let public_state = sprintf('%.J', status);
+  if (public_state == state.published && now - state.publishedAt < 5) return;
+  status.heartbeat = now;
+@@ -7926,6 +8018,9 @@
+ 
+ function failover_reset_samples(state) {
+  state.generation = null;
++ state.speedAt = state.speedKbps = state.roundAt = null;
++ state.rxBytes = state.rxAt = state.recentFastAt = state.recentRate = null;
++ state.dropped = false;
+  state.lastSample = null;
+  state.failures = 0;
+  state.degradedSamples = 0;
+@@ -7935,6 +8030,7 @@
+ }
+ 
+ function failover_reset_candidates(state) {
++ state.roundAt = null;
+  state.attemptedIds = [];
+  state.nextProbeAt = 0;
+  state.retryAt = 0;
+@@ -7942,15 +8038,22 @@
+ 
+ function failover_count_sample(state, sample) {
+  let guard = sample.guard;
+- let generation = join(':', [guard.pid, guard.start, guard.configStamp, guard.configSha256]);
++ let generation = speed_generation(guard);
+  if (state.generation != generation || (state.lastSample != null && sample.checkedAt - state.lastSample > 20))
+   failover_reset_samples(state);
+  state.generation = generation;
+  if (state.lastSample == sample.checkedAt) return;
+  state.lastSample = sample.checkedAt;
+  state.latencyMs = sample.ok ? failover_latency(guard.latencyMs) : null;
+- state.reason = !sample.ok ? 'unreachable' : state.latencyMs != null &&
+-  state.latencyMs >= failover_limit(state) ? 'slow' : null;
++ let bytes = trim(fs.readfile('/sys/class/net/br-vpn5/statistics/tx_bytes') ?? '');
++ state.dropped = download_dropped(state, sample.checkedAt, match(bytes, /^[0-9]+$/) ? int(bytes) : null);
++ let previous_reason = state.reason;
++ state.reason = !sample.ok ? 'unreachable' : (state.dropped || (state.latencyMs != null &&
++  state.latencyMs >= failover_limit(state))) ? 'slow' : null;
++ if (previous_reason != state.reason) {
++  failover_reset_candidates(state);
++  state.degradedSamples = 0;
++ }
+  if (sample.ok) state.failures = 0;
+  else if (state.failures < FAILOVER_FAILURES_REQUIRED) state.failures++;
+  if (state.reason != null) {
+@@ -7965,7 +8068,7 @@
+ }
+ 
+ function new_failover_state() {
+- let state = {activeId: null, cooldownUntil: 0, lastSwitchAt: null, storeStamp: null, candidateIds: []};
++ let state = {activeId: null, cooldownUntil: 0, nextSpeedAt: 0, speedCursor: 0, lastSwitchAt: null, storeStamp: null, candidateIds: []};
+  failover_reset_samples(state);
+  failover_reset_candidates(state);
+  return state;
+@@ -8003,8 +8106,19 @@
+  if (now < state.cooldownUntil) return failover_publish(state, 'cooldown', now);
+  let alternatives = failover_candidates(state, active_id);
+  if (!length(alternatives)) return failover_publish(state, 'no_alternative', now);
++ if (state.reason == 'slow') {
++  if (!speed_round(state, sample, now)) {
++   let phase = state.speedKbps == null ? 'speed_unavailable' :
++    state.speedKbps >= SPEED_MIN_KBPS ? 'speed_ok' : 'speed_wait';
++   return failover_publish(state, phase, route.mono());
++  }
++  now = route.mono();
++  let start = state.speedCursor % length(alternatives);
++  for (let i = 0; i < start; i++) push(alternatives, shift(alternatives));
++ }
+  let remaining = filter(alternatives, id => index(state.attemptedIds, id) < 0);
+  if (!length(remaining)) {
++  if (state.reason == 'slow') return failover_publish(state, 'speed_wait', now);
+   if (!state.retryAt) state.retryAt = now + FAILOVER_RETRY_SECONDS;
+   if (now < state.retryAt) return failover_publish(state, 'alternative_unavailable', now);
+   failover_reset_candidates(state);
+@@ -8012,6 +8126,7 @@
+  }
+  if (now < state.nextProbeAt) return failover_publish(state, 'recovering', now);
+  let candidate_id = remaining[0];
++ if (state.reason == 'slow') state.speedCursor = (state.speedCursor + 1) % length(alternatives);
+  failover_publish(state, 'recovering', now);
+  let connected = failover_run_attempt(active_id, candidate_id, state.reason, failover_limit(state));
+  now = route.mono();
+@@ -8048,6 +8163,11 @@
+ }
+ 
+ if (getenv('REQUEST_METHOD') == null) {
++ if (ARGV[0] == '--auto-speed-candidate') {
++  let rate = measure_speed(true);
++  if (rate != null) printf('%d\n', rate);
++  exit(0);
++ }
+  if (ARGV[0] == '--auto-failover-daemon') { failover_daemon(); exit(0); }
+  if (ARGV[0] == '--auto-failover-attempt') {
+   try { printf('%.J\n', failover_attempt(ARGV[1], ARGV[2], ARGV[3], int(ARGV[4]))); }
+@@ -8058,7 +8178,7 @@
+   let pending = ARGV[6] == 'pending';
+   let latency = pending ? null : failover_latency(int(ARGV[6]));
+   if (type(ARGV[3]) == 'string' && (pending || latency != null) &&
+-      failover_guard(ARGV[1], ARGV[2], ARGV[4], int(ARGV[5]), latency, ARGV[3]))
++      failover_guard(ARGV[1], ARGV[2], ARGV[4], int(ARGV[5]), latency, ARGV[3], int(ARGV[7] ?? "0")))
+    printf('ready\n');
+   exit(0);
+  }
+--- a/www-routervpn/routervpn/index.html
++++ b/www-routervpn/routervpn/index.html
+@@ -1208,7 +1208,7 @@
+         </div>
+ 
+         <div class="owner-settings" data-owner-only data-router-only hidden>
+-          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.31.1"
++          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.32.0"
+                    aria-labelledby="panelUpdateTitle">
+             <div class="panel-heading">
+               <div class="panel-heading__icon" aria-hidden="true">
+@@ -1329,7 +1329,7 @@
+         <header class="page-header"><div><h1>Профили и прокси</h1><p>Добавляйте серверы и подключайте сохранённый профиль отдельно. Секции можно свернуть.</p></div></header>
+         <article id="autoPanel" class="panel auto-failover" data-owner-only data-router-only hidden aria-labelledby="autoHeading">
+           <h2 id="autoHeading">Автопереключение серверов</h2>
+-          <p class="muted">При первом сбое или устойчиво высокой задержке роутер проверяет другие сохранённые серверы и выбирает подходящий. Это работает и при закрытой панели.</p>
++          <p class="muted">При обрыве связи роутер сразу ищет замену. При устойчивом замедлении он проверяет скорость через VPN и сравнивает серверы. За один проход расходуется до 4 МиБ трафика.</p>
+           <form id="autoFailoverForm">
+             <label class="auto-failover__toggle"><input id="autoEnabled" type="checkbox" disabled> Переключаться при ухудшении связи</label>
+             <div class="button-row"><button id="autoSave" class="button button--primary" type="submit" disabled>Сохранить</button></div>
+@@ -1428,6 +1428,6 @@
+ <script src="/routervpn/static/route.js?v=3d3165649e7b"></script>
+ <script src="/routervpn/static/policy.js?v=c5d33efb66fe"></script>
+   <script src="/routervpn/static/update.js?v=98762d296151"></script>
+-  <script src="/routervpn/static/auto.js?v=c418122cd5a9"></script>
++  <script src="/routervpn/static/auto.js?v=15b5bd2f3daf"></script>
+ </body>
+ </html>
+--- a/www-routervpn/routervpn/static/auto.js
++++ b/www-routervpn/routervpn/static/auto.js
+@@ -12,6 +12,10 @@
+   const labels = {
+     disabled: 'Автопереключение выключено.',
+     healthy: 'Текущий VPN работает.',
++    measuring: 'Измеряем скорость загрузки через VPN…',
++    speed_ok: 'Скорость достаточная. Оставляем текущий сервер.',
++    speed_wait: 'Заметно более быстрого сервера пока нет. Продолжаем наблюдение.',
++    speed_unavailable: 'Замер скорости не удался. Текущий сервер сохранён.',
+     recovering: 'Роутер проверяет другой сохранённый сервер.',
+     needs_connection: 'Сначала подключитесь к одному из сохранённых серверов.',
+     no_alternative: 'Добавьте ещё один сервер, чтобы роутер мог переключаться.',
+@@ -57,8 +61,13 @@
+     let text = labels[report?.phase] || 'Ждём запуска автопереключения.';
+     if (report?.phase === 'confirming') {
+       text = report.reason === 'slow'
+-        ? 'Связь замедлилась. Проверяем, сохранится ли высокая задержка.'
++        ? 'Связь замедлилась. Проверяем, сохранится ли ухудшение.'
+         : 'Проверка VPN не прошла. Ищем другой сервер.';
++    }
++    if (Number.isInteger(report?.speedKbps) && report.speedKbps > 0 && Number.isInteger(report.speedAt)) {
++      const rate = (report.speedKbps / 1000).toLocaleString('ru-RU', {maximumFractionDigits: 2});
++      const at = new Date(report.speedAt * 1000).toLocaleTimeString('ru-RU', {hour:'2-digit', minute:'2-digit'});
++      text += ' Последний замер в ' + at + ' — ' + rate + ' Мбит/с.';
+     }
+     if (Number.isInteger(report?.lastSwitchAt)) {
+       const switchedAt = new Date(report.lastSwitchAt * 1000).toLocaleTimeString('ru-RU', {
