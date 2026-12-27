@@ -1,0 +1,360 @@
+--- a/etc/init.d/xray-custom
++++ b/etc/init.d/xray-custom
+@@ -76,7 +76,15 @@
+     chmod 0600 "$CHECK_LOG"
+ 
+     procd_open_instance
+-    procd_set_param env XRAY_LOCATION_ASSET=/
++    # During a transaction submit a changed instance to procd only after
++    # preparing the binary and testing the actual production configuration.
++    # procd starts the successor as soon as its predecessor has exited.
++    if [ "${ROUTERVPN_CONNECT_TRANSACTION:-}" = routervpn-connect-v1 ] &&
++       [ -n "${ROUTERVPN_GENERATION:-}" ]; then
++        procd_set_param env XRAY_LOCATION_ASSET=/ "ROUTERVPN_GENERATION=$ROUTERVPN_GENERATION"
++    else
++        procd_set_param env XRAY_LOCATION_ASSET=/
++    fi
+     procd_set_param command "$XRAY_BIN" run -config "$XRAY_CONFIG"
+     procd_set_param respawn 3600 5 5
+     procd_set_param stdout 1
+--- a/etc/routervpn/panel-version
++++ b/etc/routervpn/panel-version
+@@ -1 +1 @@
+-3.32.1
++3.32.2
+--- a/usr/libexec/routervpn/production-health.uc
++++ b/usr/libexec/routervpn/production-health.uc
+@@ -53,14 +53,31 @@
+  return {id:active.value.profileId,activeRaw:active.raw,configSha256:digest[1],configStamp:config.stamp,pid:process.pid,start:process.start};
+ }
+ function same(a,b){return a!=null&&b!=null&&a.id==b.id&&a.activeRaw==b.activeRaw&&a.configSha256==b.configSha256&&a.configStamp==b.configStamp&&a.pid==b.pid&&a.start==b.start;}
++// One HTTPS request per scheduled round. If the IP service fails,
++ // use the other endpoint on the next round through the same VPN.
++let alternateUntil=0;
++function trace_address(raw){
++ let found=null;
++ for(let line in split(raw,'\n')){
++  if(index(line,'ip=')!=0)continue;
++  if(found!=null)return null;
++  found=trim(substr(line,3));
++ }
++ return probe.valid_ipv4(found??'')?found:null;
++}
+ function https_probe(){
+  // The direct parent owns this bounded curl pipe. There is no background
+  // process or unlimited DNS wait; only the production SOCKS endpoint is used.
+- let started=now_ms();
+- let p=fs.popen("exec /usr/bin/curl --disable --silent --show-error --fail --socks5-hostname 127.0.0.1:1081 --noproxy '' --proto '=https' --max-redirs 0 --connect-timeout 3 --max-time 4 --max-filesize 64 --url https://api.ipify.org 2>/dev/null",'r');
++ let started=now_ms(),alt=started<alternateUntil;
++ let url=alt?'https://speed.cloudflare.com/cdn-cgi/trace':'https://api.ipify.org';
++ let p=fs.popen("exec /usr/bin/curl --disable --silent --show-error --fail --socks5-hostname 127.0.0.1:1081 --noproxy '' --proto '=https' --max-redirs 0 --connect-timeout 3 --max-time 4 --max-filesize 1024 --write-out '%{http_code}' --url "+url+" 2>/dev/null",'r');
+  if(!p)return {ok:false,code:'health_http_failure'};
+- let raw=p.read('all')??'',status=p.close(),ip=trim(raw);
+- return status==0&&length(raw)<=64&&probe.valid_ipv4(ip)?{ok:true,code:'ok',ip,latencyMs:int(now_ms()-started)}:{ok:false,code:'health_http_failure'};
++ let raw=p.read('all')??'',status=p.close(),body=substr(raw,0,length(raw)-3);
++ let ip=alt?trace_address(body):trim(body);
++ if(status==0&&length(raw)>=3&&substr(raw,-3)=='200'&&length(body)<=(alt?1024:64)&&probe.valid_ipv4(ip??''))
++  return {ok:true,code:'ok',ip,latencyMs:int(now_ms()-started)};
++ alternateUntil=alt?0:now_ms()+600000;
++ return {ok:false,code:'health_http_failure'};
+ }
+ function sample(){
+  if(busy()||!connection.status().allowed)return {skipped:true,code:'manual_or_paused'};
+--- a/usr/libexec/routervpn/routervpn-connect
++++ b/usr/libexec/routervpn/routervpn-connect
+@@ -463,6 +463,76 @@
+     return 1
+ }
+ 
++# Check ownership, not just the presence of a port or the previous PID.
++# The token belongs to this transaction, never to the VPN profile.
++replacement_ready() {
++    /usr/bin/ucode -e '
++import * as fs from "fs";
++let cmd=ARGV[0]+"\x00run\x00-config\x00"+ARGV[1]+"\x00";
++let env="ROUTERVPN_GENERATION="+ARGV[2];
++function ready(p){
++ let dir="/proc/"+p+"/",owned={};
++ if(fs.readfile(dir+"cmdline")!=cmd ||
++    index(split(fs.readfile(dir+"environ")??"","\x00"),env)<0)return false;
++ for(let fd in fs.lsdir(dir+"fd")??[]){
++  let m=match(fs.readlink(dir+"fd/"+fd)??"",/^socket:\[([0-9]+)\]$/);
++  if(m)owned[m[1]]=true;
++ }
++ let tcp=false,udp=false;
++ for(let name in ["tcp","tcp6","udp","udp6"]){
++  let stream=substr(name,0,3)=="tcp";
++  for(let line in split(fs.readfile("/proc/net/"+name)??"","\n")){
++   if(index(line,":3039 ")<0)continue;
++   let f=split(trim(line),/\s+/);
++   if(substr(f[1]??"",-5)!=":3039"||!owned[f[9]])continue;
++   if(stream&&f[3]=="0A")tcp=true;
++   if(!stream&&f[3]=="07")udp=true;
++  }
++ }
++ return tcp&&udp&&fs.readfile(dir+"cmdline")==cmd;
++}
++for(let p in fs.lsdir("/proc")??[]){
++ if(!match(p,/^[0-9]+$/))continue;
++ try{if(ready(p))exit(0);}catch(e){}
++}
++exit(1);' "$XRAY_BINARY" "$XRAY_CONFIG" "$generation"
++}
++
++replace_xray() {
++    if [ "$first_activation" -eq 1 ]; then
++        transaction_service "$XRAY_SERVICE" restart && wait_for_xray
++        return $?
++    fi
++    generation="$(cat /proc/sys/kernel/random/uuid)" || return 1
++    [ "${#generation}" -eq 36 ] || return 1
++    ROUTERVPN_GENERATION="$generation" ROUTERVPN_CONNECT_TRANSACTION=routervpn-connect-v1 \
++        "$XRAY_SERVICE" reload || return 1
++    count=0
++    while [ "$count" -lt 80 ]; do
++        if cancel_requested; then
++            cancel_seen=1
++            return 1
++        fi
++        replacement_ready && return 0
++        /usr/bin/ucode -e 'sleep(75);'
++        count=$((count + 1))
++    done
++    return 1
++}
++
++activate_tproxy() {
++    # The listener port, policy rule and local route do not depend on the
++    # selected server. Refresh nft in a single batch without removing them.
++    if [ "$first_activation" -eq 0 ] &&
++       transaction_service "$TPROXY_SERVICE" status &&
++       cmp -s /etc/xray/vpn5-tproxy.nft /usr/share/nftables.d/ruleset-post/50-routervpn.nft &&
++       grep -qx 'flush table ip xray_vpn5' /etc/xray/vpn5-tproxy.nft; then
++        /usr/sbin/nft -f /etc/xray/vpn5-tproxy.nft
++    else
++        transaction_service "$TPROXY_SERVICE" restart
++    fi
++}
++
+ stop_dns_lookup() {
+     pid="$dns_pid"
+     dns_pid=""
+@@ -1203,7 +1273,7 @@
+     set_stage committing || true
+     transaction_service "$XRAY_SERVICE" enable >/dev/null 2>&1 || rollback_and_emit xray_enable_failed
+     transaction_service "$TPROXY_SERVICE" enable >/dev/null 2>&1 || rollback_and_emit tproxy_enable_failed
+-    transaction_service "$TPROXY_SERVICE" restart >/dev/null 2>&1 && transaction_service "$TPROXY_SERVICE" status >/dev/null 2>&1 || {
++    activate_tproxy >/dev/null 2>&1 && transaction_service "$TPROXY_SERVICE" status >/dev/null 2>&1 || {
+         rollback_and_emit tproxy_start_failed
+     }
+     cp -- "$active_candidate" "$ACTIVE_FILE.tmp" || rollback_and_emit active_profile_write_failed
+@@ -1252,7 +1322,7 @@
+ cp -- "$candidate" "$XRAY_CONFIG.routervpn-new" || rollback_and_emit config_write_failed
+ chmod 0600 "$XRAY_CONFIG.routervpn-new" || rollback_and_emit config_write_failed
+ mv -f -- "$XRAY_CONFIG.routervpn-new" "$XRAY_CONFIG" || rollback_and_emit config_write_failed
+-if ! transaction_service "$XRAY_SERVICE" restart >/dev/null 2>&1 || ! wait_for_xray; then
++if ! replace_xray >/dev/null 2>&1; then
+     if [ "$cancel_seen" -eq 1 ]; then
+         rollback_and_emit operation_cancelled
+     fi
+@@ -1282,7 +1352,7 @@
+ set_stage committing || true
+ if ! transaction_service "$XRAY_SERVICE" enable >/dev/null 2>&1 ||
+     ! transaction_service "$TPROXY_SERVICE" enable >/dev/null 2>&1 ||
+-    ! transaction_service "$TPROXY_SERVICE" restart >/dev/null 2>&1 ||
++    ! activate_tproxy >/dev/null 2>&1 ||
+     ! transaction_service "$TPROXY_SERVICE" status >/dev/null 2>&1; then
+     rollback_and_emit tproxy_activation_failed
+ fi
+--- a/usr/libexec/routervpn/routervpn.uc
++++ b/usr/libexec/routervpn/routervpn.uc
+@@ -7749,7 +7749,8 @@
+ const FAILOVER_SETTINGS = '/etc/routervpn/auto-settings.json';
+ const FAILOVER_STATUS = RUNTIME_DIR + '/auto-status.json';
+ const FAILOVER_HEALTH = RUNTIME_DIR + '/route-health.json';
+-const FAILOVER_FAILURES_REQUIRED = 1;
++const FAILOVER_FAILURES_REQUIRED = 2;
++const FAILOVER_DEFER_SECONDS = 600;
+ const FAILOVER_DEGRADED_REQUIRED = 3;
+ const FAILOVER_SLOW_MIN_MS = 350;
+ const FAILOVER_SLOW_MAX_MS = 800;
+@@ -7774,7 +7775,7 @@
+ 
+ function read_failover_status() {
+  let status = auto_store.read(FAILOVER_STATUS, 4096);
+- if (type(status) == 'object') delete status.speedProof;
++ if (type(status) == 'object') { delete status.speedProof; delete status.outageProof; }
+  let now = route.mono(), age = now - (status?.heartbeat ?? 0);
+  return status?.schemaVersion === 3 && type(status.heartbeat) == 'int' && age >= 0 &&
+   age <= (status.phase == 'recovering' ? 100 : 15) ? status : null;
+@@ -7947,7 +7948,15 @@
+ }
+ 
+ function failover_signal_matches(signal, reason, limit, candidate_latency, candidate_rate) {
+- if (reason == 'unreachable') return signal?.ok === false;
++ if (reason == 'unreachable') {
++  // Both admissions must see the exact negative sample which triggered
++  // the attempt. A later positive or a change of generation retires it.
++  let proof = auto_store.read(FAILOVER_STATUS, 4096)?.outageProof;
++  return signal?.ok === false && proof != null && proof.id == signal.profileId &&
++   proof.boot == signal.bootId && proof.generation == speed_generation(signal.guard) &&
++   proof.at == signal.checkedAt && type(proof.previous) == 'int' &&
++   proof.previous < proof.at && proof.at - proof.previous <= 20;
++ }
+  if (reason != 'slow' || signal?.ok !== true) return false;
+  let proof = speed_proof(signal.profileId, signal, route.mono());
+  let latency = failover_latency(signal.guard?.latencyMs);
+@@ -8038,10 +8047,31 @@
+  catch (e) { return false; }
+ }
+ 
++function failover_confirmed(state) {
++ return state.reason == 'unreachable' ?
++  state.failures >= FAILOVER_FAILURES_REQUIRED && state.previousFailure != null :
++  state.reason == 'slow' && state.degradedSamples >= FAILOVER_DEGRADED_REQUIRED;
++}
++
++// Prefer other servers for ten minutes. A confirmed outage may still use
++// a recently dropped profile as a last resort if all other choices fail.
++function order_alternatives(state, ids, now) {
++ state.deferred = filter(state.deferred, item => item.until > now);
++ let recent = map(state.deferred, item => item.id);
++ let choices = filter(ids, id => index(recent, id) < 0);
++ if (state.reason == 'unreachable')
++  for (let id in recent) if (index(ids, id) >= 0) push(choices, id);
++ return choices;
++}
++
+ function failover_publish(state, phase, now) {
+  let status = {schemaVersion: 3, phase, activeId: state.activeId, failures: state.failures,
+   degradedSamples: state.degradedSamples, latencyMs: state.latencyMs, reason: state.reason,
+-  lastSwitchAt: state.lastSwitchAt, speedKbps: state.speedKbps, speedAt: state.speedAt};
++  lastSwitchAt: state.lastSwitchAt, speedKbps: state.speedKbps, speedAt: state.speedAt,
++  startedAt:state.startedAt, missedOnce:state.missedOnce, outages:state.outages, slowSwitches:state.slowSwitches};
++ if (phase == 'recovering' && state.reason == 'unreachable' && failover_confirmed(state))
++  status.outageProof = {id:state.activeId, boot:state.sampleBoot, generation:state.generation,
++   at:state.lastSample, previous:state.previousFailure};
+  if (phase == 'recovering' && state.reason == 'slow' && state.roundAt != null)
+   status.speedProof = state.speedProof;
+  let public_state = sprintf('%.J', status);
+@@ -8054,6 +8084,7 @@
+ 
+ function failover_reset_samples(state) {
+  state.generation = null;
++ state.previousFailure = state.sampleBoot = null;
+  state.speedAt = state.speedKbps = state.roundAt = null;
+  state.rxBytes = state.rxAt = state.recentFastAt = state.recentRate = null;
+  state.dropped = false;
+@@ -8078,7 +8109,10 @@
+  if (state.generation != generation || (state.lastSample != null && sample.checkedAt - state.lastSample > 20))
+   failover_reset_samples(state);
+  state.generation = generation;
+- if (state.lastSample == sample.checkedAt) return;
++ if (state.lastSample != null && state.lastSample >= sample.checkedAt) return;
++ state.previousFailure = !sample.ok && state.failures > 0 ? state.lastSample : null;
++ if (sample.ok && state.failures == 1) state.missedOnce++;
++ state.sampleBoot = sample.bootId;
+  state.lastSample = sample.checkedAt;
+  state.latencyMs = sample.ok ? failover_latency(guard.latencyMs) : null;
+  let bytes = trim(fs.readfile('/sys/class/net/br-vpn5/statistics/tx_bytes') ?? '');
+@@ -8104,7 +8138,9 @@
+ }
+ 
+ function new_failover_state() {
+- let state = {activeId: null, cooldownUntil: 0, nextSpeedAt: 0, speedCursor: 0, lastSwitchAt: null, storeStamp: null, candidateIds: []};
++ let state = {activeId: null, cooldownUntil: 0, nextSpeedAt: 0, speedCursor: 0,
++  lastSwitchAt: null, storeStamp: null, candidateIds: [], deferred: [],
++  startedAt: time(), missedOnce: 0, outages: 0, slowSwitches: 0};
+  failover_reset_samples(state);
+  failover_reset_candidates(state);
+  return state;
+@@ -8137,10 +8173,14 @@
+  }
+  failover_count_sample(state, sample);
+  if (state.reason == null) return failover_publish(state, 'healthy', now);
+- if (state.failures < FAILOVER_FAILURES_REQUIRED && state.degradedSamples < FAILOVER_DEGRADED_REQUIRED)
++ if (!failover_confirmed(state))
+   return failover_publish(state, 'confirming', now);
+  if (now < state.cooldownUntil) return failover_publish(state, 'cooldown', now);
+  let alternatives = failover_candidates(state, active_id);
++ if (length(alternatives)) {
++  alternatives = order_alternatives(state, alternatives, now);
++  if (!length(alternatives)) return failover_publish(state, 'cooldown', now);
++ }
+  if (!length(alternatives)) return failover_publish(state, 'no_alternative', now);
+  if (state.reason == 'slow') {
+   if (!speed_round(state, sample, now)) {
+@@ -8171,6 +8211,10 @@
+   state.nextProbeAt = now + 1;
+   return failover_publish(state, 'alternative_unavailable', now);
+  }
++ state.deferred = filter(state.deferred, item => item.id != active_id && item.id != candidate_id);
++ push(state.deferred,{id:active_id, until:now + FAILOVER_DEFER_SECONDS});
++ if (state.reason == 'unreachable') state.outages++;
++ else state.slowSwitches++;
+  state.activeId = candidate_id;
+  state.lastSwitchAt = time();
+  state.cooldownUntil = now + FAILOVER_RETRY_SECONDS;
+--- a/www-routervpn/routervpn/index.html
++++ b/www-routervpn/routervpn/index.html
+@@ -234,7 +234,7 @@
+ 
+       <div class="sidebar-footer">
+         <span>RouterVPN Panel</span>
+-        <span>3.26 · Профили маршрутизации</span>
++        <span>3.32.2 · Автопереключение</span>
+       </div>
+     </aside>
+ 
+@@ -1208,7 +1208,7 @@
+         </div>
+ 
+         <div class="owner-settings" data-owner-only data-router-only hidden>
+-          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.32.1"
++          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.32.2"
+                    aria-labelledby="panelUpdateTitle">
+             <div class="panel-heading">
+               <div class="panel-heading__icon" aria-hidden="true">
+@@ -1329,7 +1329,7 @@
+         <header class="page-header"><div><h1>Профили и прокси</h1><p>Добавляйте серверы и подключайте сохранённый профиль отдельно. Секции можно свернуть.</p></div></header>
+         <article id="autoPanel" class="panel auto-failover" data-owner-only data-router-only hidden aria-labelledby="autoHeading">
+           <h2 id="autoHeading">Автопереключение серверов</h2>
+-          <p class="muted">При обрыве связи роутер сразу ищет замену. При устойчивом замедлении он проверяет скорость через VPN и сравнивает серверы. На замеры уходит до 8 МиБ за проход, не чаще раза в 20 минут.</p>
++          <p class="muted">Роутер ищет замену после двух подряд неудачных проверок текущего VPN с интервалом около 10 секунд. Недавно отключённый сервер на 10 минут уходит в конец очереди. При устойчивом замедлении он проверяет скорость через VPN и сравнивает серверы. На замеры уходит до 8 МиБ за проход, не чаще раза в 20 минут.</p>
+           <form id="autoFailoverForm">
+             <label class="auto-failover__toggle"><input id="autoEnabled" type="checkbox" disabled> Переключаться при ухудшении связи</label>
+             <div class="button-row"><button id="autoSave" class="button button--primary" type="submit" disabled>Сохранить</button></div>
+@@ -1428,6 +1428,6 @@
+ <script src="/routervpn/static/route.js?v=3d3165649e7b"></script>
+ <script src="/routervpn/static/policy.js?v=c5d33efb66fe"></script>
+   <script src="/routervpn/static/update.js?v=98762d296151"></script>
+-  <script src="/routervpn/static/auto.js?v=09d217326899"></script>
++  <script src="/routervpn/static/auto.js?v=97c282deaf3f"></script>
+ </body>
+ </html>
+--- a/www-routervpn/routervpn/static/auto.js
++++ b/www-routervpn/routervpn/static/auto.js
+@@ -62,7 +62,7 @@
+     if (report?.phase === 'confirming') {
+       text = report.reason === 'slow'
+         ? 'Связь замедлилась. Проверяем, сохранится ли ухудшение.'
+-        : 'Проверка VPN не прошла. Ищем другой сервер.';
++        : 'Одна проверка не прошла. Ждём следующего замера, сервер пока не меняем.';
+     }
+     if (Number.isInteger(report?.speedKbps) && report.speedKbps > 0 && Number.isInteger(report.speedAt)) {
+       const rate = (report.speedKbps / 1000).toLocaleString('ru-RU', {maximumFractionDigits: 2});
+@@ -74,6 +74,14 @@
+         hour: '2-digit', minute: '2-digit'
+       });
+       text += ` Последнее автопереключение в ${switchedAt}.`;
++    }
++    if (Number.isInteger(report?.startedAt) && Number.isInteger(report.missedOnce) &&
++        Number.isInteger(report.outages) && Number.isInteger(report.slowSwitches)) {
++      const since = new Date(report.startedAt * 1000).toLocaleString('ru-RU', {
++        day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
++      });
++      text += ' С ' + since + ' пропущено одиночных сбоев — ' + report.missedOnce +
++        ', переключений из-за обрыва — ' + report.outages + ', из-за скорости — ' + report.slowSwitches + '.';
+     }
+     return text;
+   }
