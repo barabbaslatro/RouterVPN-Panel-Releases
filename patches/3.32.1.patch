@@ -1,0 +1,184 @@
+--- a/etc/routervpn/panel-version
++++ b/etc/routervpn/panel-version
+@@ -1 +1 @@
+-3.32.0
++3.32.1
+--- a/usr/libexec/routervpn/routervpn.uc
++++ b/usr/libexec/routervpn/routervpn.uc
+@@ -3563,8 +3563,22 @@
+  return patched;
+ }
+ 
++// Bound outstanding writes on the VPN socket only. Idle sockets and
++// user-supplied timeouts are left alone. Legacy active records retain
++// their original fingerprint until the next successful connection.
++function bound_vpn_writes(compiled, settings, engine) {
++ let outbound = compiled?.outbound, stream = outbound?.streamSettings;
++ if (settings?.enabled === true && engine == 'xray' && outbound?.protocol == 'vless' &&
++     stream?.security == 'reality' && index(['tcp', 'grpc', 'xhttp'], stream.network) >= 0) {
++  stream.sockopt ??= {};
++  if (type(stream.sockopt) == 'object' && stream.sockopt.tcpUserTimeout == null)
++   stream.sockopt.tcpUserTimeout = 15000;
++ }
++ return compiled;
++}
++
+ function compile_tunnel_outbound(outbound, settings, engine) {
+-	try { return tunnel.compile(outbound, settings, engine); }
++	try { return bound_vpn_writes(tunnel.compile(outbound, settings, engine), settings, engine); }
+ 	catch (e) { fail('422 Unprocessable Entity', tunnel_safe_error(e)); }
+ }
+ 
+@@ -3850,11 +3864,14 @@
+ 	return engine_outbound_fingerprint(stored_profile_outbound(profile));
+ }
+ 
+-function applied_profile_engine_fingerprint(profile, settings) {
++function applied_profile_engine_fingerprint(profile, settings, bounded) {
+ 	let outbound = stored_profile_outbound(profile);
+ 	if (outbound == null) return null;
+ 	let compiled;
+-	try { compiled = tunnel.compile(outbound, settings, 'xray'); }
++	try {
++        compiled = tunnel.compile(outbound, settings, 'xray');
++        if (bounded) bound_vpn_writes(compiled, settings, 'xray');
++    }
+ 	catch (e) { return null; }
+ 	return engine_outbound_fingerprint(compiled.outbound);
+ }
+@@ -4056,7 +4073,7 @@
+ 	let match_indexes = [];
+ 	let index = 0;
+ 	for (let profile in all_stored_profiles(stored)) {
+-		if (same_non_null_fingerprint(applied_profile_engine_fingerprint(profile, applied_settings), fingerprint)) {
++		if (same_non_null_fingerprint(applied_profile_engine_fingerprint(profile, applied_settings, active?.tunnelBoundWrites === true), fingerprint)) {
+ 			push(matches, profile);
+ 			push(match_indexes, index);
+ 		}
+@@ -4476,6 +4493,7 @@
+  active.tunnelPolicySummary=patched.tunnelPolicySummary;
+  active.tunnelPolicyConnection=patched.tunnelPolicyConnection;
+ 	active.tunnelSettings = patched.tunnelSettings;
++	active.tunnelBoundWrites = true;
+ 	active.tunnelRevision = patched.tunnelRevision;
+ 	active.tunnelConfigFingerprint = private_sha256(sprintf('%.J', patched.config));
+ 	if (active.tunnelConfigFingerprint == null)
+@@ -6643,6 +6661,19 @@
+  return record;
+ }
+ 
++// Some providers send syntactically valid proxy links containing a
++// renewal notice. Never commit that document as a successful refresh.
++function subscription_notice(imported, profiles) {
++ if (imported?.source != 'https-subscription') return false;
++ for (let p in profiles ?? []) {
++  let label = p?.originalName ?? p?.name ?? '';
++  if (type(label) == 'string' &&
++      match(label, /([Сс]сылка устарела|[Сс]рок действия ссылки ист[её]к|subscription link (has )?expired|expired subscription link)/i))
++   return true;
++ }
++ return false;
++}
++
+ function parsed_subscription(imported) {
+ 	let candidates = subscription_candidates(imported);
+ 	if (!length(candidates))
+@@ -6671,6 +6702,11 @@
+ 	}
+ 	if (!length(profiles))
+ 		fail('422 Unprocessable Entity', 'No supported subscription profiles were found');
++	if (subscription_notice(imported, profiles))
++        response('422 Unprocessable Entity', {
++            error: 'subscription_link_expired',
++            detail: 'Ссылка на подписку устарела. Получите новую у поставщика. Сохранённые профили не изменены.'
++        });
+ 	assign_country_display_names(profiles);
+ 	return {
+ 		profiles,
+@@ -7809,7 +7845,7 @@
+ 
+ // Measure only an already degraded path. Both probes use a fixed local proxy
+ // with an empty no-proxy list, no redirects and no file containing the body.
+-const SPEED_INTERVAL = 600;
++const SPEED_INTERVAL = 1200;
+ const SPEED_WINDOW = 75;
+ const SPEED_MIN_KBPS = 3000;
+ const SPEED_CANDIDATES = 3;
+@@ -7820,18 +7856,18 @@
+  let bytes = int(m[1]), first = +m[2], total = +m[3];
+  // A slow line may hit the six second deadline mid-body. Never count an
+  // HTTP error page, an early disconnect or a failed TLS negotiation.
+- if (bytes < 65536 || bytes > 1048576 || first <= 0 || total <= first ||
+-     (rc == 0 ? bytes != 1048576 : rc != 28 || total < 5.9)) return null;
+- let rate = int(bytes * 0.008 / (total - first));
++ if (bytes < 65536 || bytes > 2097152 || first <= 0 || total <= first ||
++     (rc == 0 ? bytes != 2097152 : rc != 28 || total < 5.9)) return null;
++ let rate = int(bytes * 0.008 / total);
+  return rate > 0 && rate <= 10000000 ? rate : null;
+ }
+ 
+ function measure_speed(candidate) {
+  let proxy = candidate ? '--proxy http://127.0.0.1:20881' : '--socks5-hostname 127.0.0.1:1081';
+  let p = fs.popen("exec /usr/bin/curl --disable --silent --fail --noproxy '' " + proxy +
+-  " --proto '=https' --max-redirs 0 --connect-timeout 4 --max-time 6 --max-filesize 1048576" +
++  " --proto '=https' --max-redirs 0 --connect-timeout 4 --max-time 6 --max-filesize 2097152" +
+   " --output /dev/null --write-out '%{http_code} %{size_download} %{time_starttransfer} %{time_total}'" +
+-  " 'https://speed.cloudflare.com/__down?bytes=1048576' 2>/dev/null", 'r');
++  " 'https://speed.cloudflare.com/__down?bytes=2097152' 2>/dev/null", 'r');
+  if (!p) return null;
+  let raw = p.read('all') ?? '', rc = p.close();
+  return transfer_kbps(raw, rc);
+--- a/www-routervpn/routervpn/index.html
++++ b/www-routervpn/routervpn/index.html
+@@ -1208,7 +1208,7 @@
+         </div>
+ 
+         <div class="owner-settings" data-owner-only data-router-only hidden>
+-          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.32.0"
++          <article id="panelUpdate" class="panel owner-settings-card" data-panel-version="3.32.1"
+                    aria-labelledby="panelUpdateTitle">
+             <div class="panel-heading">
+               <div class="panel-heading__icon" aria-hidden="true">
+@@ -1329,7 +1329,7 @@
+         <header class="page-header"><div><h1>Профили и прокси</h1><p>Добавляйте серверы и подключайте сохранённый профиль отдельно. Секции можно свернуть.</p></div></header>
+         <article id="autoPanel" class="panel auto-failover" data-owner-only data-router-only hidden aria-labelledby="autoHeading">
+           <h2 id="autoHeading">Автопереключение серверов</h2>
+-          <p class="muted">При обрыве связи роутер сразу ищет замену. При устойчивом замедлении он проверяет скорость через VPN и сравнивает серверы. За один проход расходуется до 4 МиБ трафика.</p>
++          <p class="muted">При обрыве связи роутер сразу ищет замену. При устойчивом замедлении он проверяет скорость через VPN и сравнивает серверы. На замеры уходит до 8 МиБ за проход, не чаще раза в 20 минут.</p>
+           <form id="autoFailoverForm">
+             <label class="auto-failover__toggle"><input id="autoEnabled" type="checkbox" disabled> Переключаться при ухудшении связи</label>
+             <div class="button-row"><button id="autoSave" class="button button--primary" type="submit" disabled>Сохранить</button></div>
+@@ -1424,10 +1424,10 @@
+ 
+   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+ 
+-  <script src="/routervpn/static/app.js?v=201cce5298e3"></script>
++  <script src="/routervpn/static/app.js?v=630d0c33f083"></script>
+ <script src="/routervpn/static/route.js?v=3d3165649e7b"></script>
+ <script src="/routervpn/static/policy.js?v=c5d33efb66fe"></script>
+   <script src="/routervpn/static/update.js?v=98762d296151"></script>
+-  <script src="/routervpn/static/auto.js?v=15b5bd2f3daf"></script>
++  <script src="/routervpn/static/auto.js?v=09d217326899"></script>
+ </body>
+ </html>
+--- a/www-routervpn/routervpn/static/app.js
++++ b/www-routervpn/routervpn/static/app.js
+@@ -6141,6 +6141,7 @@
+ 	const hysteriaCode = Object.hasOwn(hysteriaErrors, error?.code) ? error.code : Object.hasOwn(hysteriaErrors, error?.message) ? error.message : null;
+ 	if (hysteriaCode) return hysteriaErrors[hysteriaCode];
+ 	const subscriptionErrors = {
++      subscription_link_expired: "Ссылка на подписку устарела. Получите новую у поставщика и замените её в настройках подписки.",
+ 	  subscription_dns_failed: "Роутер не смог определить адрес сервера подписки. Проверьте интернет и DNS.",
+ 	  subscription_tls_failed: "Роутер не смог проверить защищённое соединение с сервером подписки. Проверьте дату роутера и доступность сервера.",
+ 	  subscription_timeout: "Сервер подписки не ответил вовремя. Попробуйте загрузить список позже.",
+--- a/www-routervpn/routervpn/static/auto.js
++++ b/www-routervpn/routervpn/static/auto.js
+@@ -67,7 +67,7 @@
+     if (Number.isInteger(report?.speedKbps) && report.speedKbps > 0 && Number.isInteger(report.speedAt)) {
+       const rate = (report.speedKbps / 1000).toLocaleString('ru-RU', {maximumFractionDigits: 2});
+       const at = new Date(report.speedAt * 1000).toLocaleTimeString('ru-RU', {hour:'2-digit', minute:'2-digit'});
+-      text += ' Последний замер в ' + at + ' — ' + rate + ' Мбит/с.';
++      text += ' Загрузка с учётом подключения в ' + at + ' — ' + rate + ' Мбит/с.';
+     }
+     if (Number.isInteger(report?.lastSwitchAt)) {
+       const switchedAt = new Date(report.lastSwitchAt * 1000).toLocaleTimeString('ru-RU', {
